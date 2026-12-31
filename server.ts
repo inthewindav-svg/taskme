@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import Stripe from 'stripe';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,6 +59,124 @@ interface AuthContext {
 
 const ADMIN_BOOTSTRAP_EMAIL = 'chris@inthewindav.com';
 const DEFAULT_PLATFORM_FEE_PERCENT = 15;
+const DEFAULT_APP_ORIGIN = 'https://ais-pre-6dn3y6hpmtal2fwk3dfpeu-666457588532.us-east1.run.app';
+const expressAccountsByUid = new Map<string, string>();
+let cachedStripeSecret = '';
+let cachedStripeInstance: Stripe | null = null;
+
+function getServerStripe(): Stripe {
+  const key = (process.env.STRIPE_SECRET_KEY || '').trim();
+  if (!key || key === 'sk_test_MY_STRIPE_SECRET_KEY') {
+    throw new ApiError(
+      503,
+      'Stripe is not configured yet. Add your sandbox STRIPE_SECRET_KEY (sk_test_...) in AI Studio Secrets or deploy Firebase Cloud Functions.',
+      'STRIPE_NOT_CONFIGURED'
+    );
+  }
+  if (!key.startsWith('sk_test_') && !key.startsWith('rk_test_')) {
+    throw new ApiError(
+      400,
+      'Only sandbox Stripe keys (sk_test_ or rk_test_) are permitted in this configuration.',
+      'INVALID_STRIPE_KEY'
+    );
+  }
+  if (!cachedStripeInstance || cachedStripeSecret !== key) {
+    cachedStripeSecret = key;
+    cachedStripeInstance = new Stripe(key);
+  }
+  return cachedStripeInstance;
+}
+
+function resolveAppOrigin(req: Request): string {
+  const candidates = [
+    process.env.APP_URL,
+    process.env.APP_BASE_URL,
+    typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+    req.get('host')
+      ? `${req.headers['x-forwarded-proto'] === 'http' ? 'http' : 'https'}://${req.get('host')}`
+      : undefined,
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const parsed = new URL(candidate);
+      const isLocal =
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname.endsWith('.local');
+      if (parsed.protocol === 'https:' && !isLocal) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed candidate
+    }
+  }
+  return DEFAULT_APP_ORIGIN;
+}
+
+async function findExistingStripeAccountId(
+  stripe: Stripe,
+  uid: string,
+  taskerDoc: Record<string, unknown> | null
+): Promise<string> {
+  const storedId =
+    taskerDoc && typeof taskerDoc.stripeAccountId === 'string' ? taskerDoc.stripeAccountId.trim() : '';
+  if (storedId) {
+    expressAccountsByUid.set(uid, storedId);
+    return storedId;
+  }
+  const cached = expressAccountsByUid.get(uid);
+  if (cached) return cached;
+
+  try {
+    const accounts = await stripe.accounts.list({ limit: 100 });
+    const matched = accounts.data.find((acct) => acct.metadata?.firebaseUid === uid);
+    if (matched) {
+      expressAccountsByUid.set(uid, matched.id);
+      return matched.id;
+    }
+  } catch {
+    // Non-fatal; caller can create if needed
+  }
+  return '';
+}
+
+function extractStripeAccountReadiness(account: Stripe.Account): {
+  stripeTransfersStatus: 'active' | 'pending' | 'restricted' | 'inactive';
+  stripeRequirementsDue: string[];
+  payoutsEnabled: boolean;
+} {
+  const transfersCap = account.capabilities?.transfers;
+  const pastDue = Array.isArray(account.requirements?.past_due)
+    ? account.requirements.past_due
+    : [];
+  const currentlyDue = Array.isArray(account.requirements?.currently_due)
+    ? account.requirements.currently_due
+    : [];
+  const stripeRequirementsDue = [...pastDue, ...currentlyDue]
+    .map((item) => String(item).slice(0, 120))
+    .slice(0, 10);
+
+  if (account.payouts_enabled && transfersCap === 'active') {
+    return {
+      stripeTransfersStatus: 'active',
+      stripeRequirementsDue,
+      payoutsEnabled: true,
+    };
+  }
+  if (account.requirements?.disabled_reason) {
+    return {
+      stripeTransfersStatus: 'restricted',
+      stripeRequirementsDue,
+      payoutsEnabled: false,
+    };
+  }
+  return {
+    stripeTransfersStatus: 'pending',
+    stripeRequirementsDue,
+    payoutsEnabled: false,
+  };
+}
 
 class ApiError extends Error {
   status: number;
@@ -2276,6 +2395,126 @@ async function startServer(): Promise<void> {
         token
       );
       res.json({ ok: true, uid: targetUid });
+    })
+  );
+
+  // ── Stripe Connect Express Routes (Node.js Backend) ──────────────────────
+  app.post(
+    '/api/stripe/connect/onboarding-link',
+    asyncRoute(async (req, res) => {
+      const authCtx = requireAuth(req);
+      const body = (req.body ?? {}) as { userId?: unknown; returnPath?: unknown };
+      const targetUserId = body.userId ? assertValidId(body.userId, 'userId') : authCtx.uid;
+
+      if (authCtx.uid !== targetUserId) {
+        await requireAdmin(req);
+      }
+
+      const taskerDoc = await firestoreGetDoc(['taskerProfiles', targetUserId], authCtx.token);
+      if (!taskerDoc) {
+        throw new ApiError(404, 'Create your Tasker profile before connecting Stripe.', 'TASKER_NOT_FOUND');
+      }
+
+      const stripe = getServerStripe();
+      let stripeAccountId = await findExistingStripeAccountId(stripe, targetUserId, taskerDoc);
+
+      if (!stripeAccountId) {
+        const displayName =
+          typeof taskerDoc.displayName === 'string' && taskerDoc.displayName.trim()
+            ? taskerDoc.displayName.trim().slice(0, 80)
+            : 'Task Me Tasker';
+        const account = await stripe.accounts.create(
+          {
+            type: 'express',
+            country: 'US',
+            email: authCtx.uid === targetUserId && authCtx.email ? authCtx.email : undefined,
+            capabilities: {
+              transfers: { requested: true },
+            },
+            business_type: 'individual',
+            business_profile: {
+              name: displayName,
+              product_description: 'Local tasks and home services fulfilled via Task Me',
+            },
+            metadata: {
+              firebaseUid: targetUserId,
+              platform: 'task-me',
+            },
+          },
+          { idempotencyKey: `acct_express_${targetUserId}` }
+        );
+        stripeAccountId = account.id;
+        expressAccountsByUid.set(targetUserId, stripeAccountId);
+      }
+
+      const origin = resolveAppOrigin(req);
+      const returnPath =
+        body.returnPath === '/admin' ? '/admin' : '/profile/tasker/payouts?onboarding=return';
+      const refreshPath =
+        body.returnPath === '/admin' ? '/admin' : '/profile/tasker/payouts?onboarding=refresh';
+
+      const accountLink = await stripe.accountLinks.create({
+        account: stripeAccountId,
+        refresh_url: `${origin}${refreshPath}`,
+        return_url: `${origin}${returnPath}`,
+        type: 'account_onboarding',
+      });
+
+      res.json({
+        url: accountLink.url,
+        stripeAccountId,
+      });
+    })
+  );
+
+  app.post(
+    '/api/stripe/connect/status',
+    asyncRoute(async (req, res) => {
+      const authCtx = requireAuth(req);
+      const body = (req.body ?? {}) as { userId?: unknown };
+      const targetUserId = body.userId ? assertValidId(body.userId, 'userId') : authCtx.uid;
+
+      if (authCtx.uid !== targetUserId) {
+        await requireAdmin(req);
+      }
+
+      const taskerDoc = await firestoreGetDoc(['taskerProfiles', targetUserId], authCtx.token);
+      const stripe = getServerStripe();
+      const stripeAccountId = await findExistingStripeAccountId(stripe, targetUserId, taskerDoc);
+
+      if (!stripeAccountId) {
+        res.json({
+          stripeAccountId: '',
+          stripeTransfersStatus: 'inactive',
+          stripeRequirementsDue: [],
+          payoutsEnabled: false,
+        });
+        return;
+      }
+
+      const account = await stripe.accounts.retrieve(stripeAccountId);
+      const readiness = extractStripeAccountReadiness(account);
+      res.json({
+        stripeAccountId,
+        ...readiness,
+      });
+    })
+  );
+
+  app.post(
+    '/api/stripe/connect/dashboard-link',
+    asyncRoute(async (req, res) => {
+      const authCtx = requireAuth(req);
+      const taskerDoc = await firestoreGetDoc(['taskerProfiles', authCtx.uid], authCtx.token);
+      const stripe = getServerStripe();
+      const stripeAccountId = await findExistingStripeAccountId(stripe, authCtx.uid, taskerDoc);
+
+      if (!stripeAccountId) {
+        throw new ApiError(400, 'Connect a Stripe Express account first.', 'STRIPE_NOT_CONNECTED');
+      }
+
+      const loginLink = await stripe.accounts.createLoginLink(stripeAccountId);
+      res.json({ url: loginLink.url });
     })
   );
 

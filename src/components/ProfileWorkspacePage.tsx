@@ -162,6 +162,10 @@ export default function ProfileWorkspacePage({
   const [stripeBusy, setStripeBusy] = useState<'onboard' | 'sync' | 'dashboard' | null>(null);
   const [stripeError, setStripeError] = useState<string | null>(null);
   const [stripeStatusNote, setStripeStatusNote] = useState<string | null>(null);
+  const [stripeRedirectLink, setStripeRedirectLink] = useState<{
+    url: string;
+    label: string;
+  } | null>(null);
 
   useEffect(() => {
     setSecurityError(null);
@@ -393,17 +397,51 @@ export default function ProfileWorkspacePage({
     }
   };
 
+  const openExternalStripeUrl = (url: string, label: string, note: string) => {
+    const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+    if (!inIframe) {
+      window.location.assign(url);
+      return;
+    }
+
+    setStripeRedirectLink({ url, label });
+    setStripeStatusNote(note);
+    setStripeBusy(null);
+
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  };
+
   const handleStartStripeOnboarding = async () => {
     if (!taskerProfile) return;
     setStripeBusy('onboard');
     setStripeError(null);
     setStripeStatusNote(null);
+    setStripeRedirectLink(null);
     try {
       const res = await requestConnectOnboardingLink({ returnPath: '/' });
       if (!isSafeHttpsUrl(res.url)) {
         throw new Error('Stripe returned an invalid onboarding URL.');
       }
-      window.location.assign(res.url);
+      if (res.stripeAccountId && !taskerProfile.stripeAccountId) {
+        onUpdateTaskerProfile({
+          ...taskerProfile,
+          stripeAccountId: res.stripeAccountId,
+          stripeConnectVersion: 'v2',
+          stripeTransfersStatus: taskerProfile.stripeTransfersStatus || 'pending',
+        });
+      }
+      openExternalStripeUrl(
+        res.url,
+        'Continue to Stripe Express',
+        'Your Stripe Express onboarding session is ready. If a new tab did not open automatically, click Continue to Stripe Express below.'
+      );
     } catch (err) {
       setStripeError(
         err instanceof Error ? err.message : 'Unable to start Stripe Connect onboarding.'
@@ -429,6 +467,7 @@ export default function ProfileWorkspacePage({
       });
       if (res.stripeTransfersStatus === 'active') {
         setStripeStatusNote('Automatic payouts are active on your Stripe Express account.');
+        setStripeRedirectLink(null);
       } else {
         setStripeStatusNote(
           `Stripe status refreshed: ${res.stripeTransfersStatus}. Complete any remaining verification items to enable payouts.`
@@ -448,12 +487,17 @@ export default function ProfileWorkspacePage({
     setStripeBusy('dashboard');
     setStripeError(null);
     setStripeStatusNote(null);
+    setStripeRedirectLink(null);
     try {
       const res = await requestExpressDashboardLink();
       if (!isSafeHttpsUrl(res.url)) {
         throw new Error('Stripe returned an invalid Express Dashboard URL.');
       }
-      window.location.assign(res.url);
+      openExternalStripeUrl(
+        res.url,
+        'Open Stripe Express Dashboard',
+        'Your Stripe Express Dashboard link is ready. If a new tab did not open automatically, click Open Stripe Express Dashboard below.'
+      );
     } catch (err) {
       setStripeError(
         err instanceof Error ? err.message : 'Unable to open the Stripe Express Dashboard.'
@@ -1765,9 +1809,22 @@ export default function ProfileWorkspacePage({
                 )}
 
                 {stripeStatusNote && (
-                  <div className="border border-slate-200 bg-slate-50 text-slate-800 text-xs font-medium rounded-lg px-3.5 py-2.5 flex items-center gap-2">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>{stripeStatusNote}</span>
+                  <div className="border border-slate-200 bg-slate-50 text-slate-800 text-xs font-medium rounded-lg px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>{stripeStatusNote}</span>
+                    </div>
+                    {stripeRedirectLink && (
+                      <a
+                        href={stripeRedirectLink.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg whitespace-nowrap shrink-0"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        {stripeRedirectLink.label}
+                      </a>
+                    )}
                   </div>
                 )}
 

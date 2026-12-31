@@ -1,5 +1,5 @@
 import { httpsCallable } from 'firebase/functions';
-import { functions } from '../lib/firebase';
+import { auth, functions } from '../lib/firebase';
 import type { StripeTransfersStatus } from '../types/marketplace';
 
 export interface ConnectOnboardingResponse {
@@ -34,24 +34,59 @@ export interface RefundPaymentResponse {
   refundId: string;
 }
 
-function formatCallableError(fnName: string, err: unknown): Error {
+function isFunctionsUnavailableError(err: unknown): boolean {
   const code =
     err && typeof err === 'object' && 'code' in err
       ? String((err as { code?: unknown }).code || '')
       : '';
-  const message = err instanceof Error ? err.message : String(err);
+  const message = (err instanceof Error ? err.message : String(err)).toLowerCase();
 
-  if (
+  return (
     code === 'functions/not-found' ||
     code === 'functions/internal' ||
-    message.toLowerCase().includes('cors') ||
-    message.toLowerCase().includes('failed to fetch')
-  ) {
+    code === 'functions/unavailable' ||
+    message.includes('cors') ||
+    message.includes('failed to fetch') ||
+    message.includes('load failed') ||
+    message.includes('network')
+  );
+}
+
+function formatCallableError(fnName: string, err: unknown): Error {
+  if (isFunctionsUnavailableError(err)) {
     return new Error(
       `Stripe Connect service "${fnName}" is not deployed yet. Deploy functions with sandbox STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET configured to activate live onboarding and payouts.`
     );
   }
+  const message = err instanceof Error ? err.message : String(err);
   return new Error(message || `Failed to call ${fnName}.`);
+}
+
+async function callNodeStripeBackend<TResponse>(
+  path: string,
+  payload: Record<string, unknown>
+): Promise<TResponse> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Please sign in first to connect your Stripe account.');
+  }
+  const idToken = await user.getIdToken();
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as TResponse & {
+    error?: string;
+    code?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || `Stripe backend request failed (${res.status}).`);
+  }
+  return data;
 }
 
 export function isSafeHttpsUrl(value: string): boolean {
@@ -78,7 +113,17 @@ export async function requestConnectOnboardingLink(options?: {
     }
     return result.data;
   } catch (err) {
-    throw formatCallableError('createConnectOnboardingLink', err);
+    if (!isFunctionsUnavailableError(err)) {
+      throw formatCallableError('createConnectOnboardingLink', err);
+    }
+    const fallback = await callNodeStripeBackend<ConnectOnboardingResponse>(
+      '/api/stripe/connect/onboarding-link',
+      (options ?? {}) as Record<string, unknown>
+    );
+    if (!fallback?.url || !isSafeHttpsUrl(fallback.url)) {
+      throw new Error('Stripe returned an invalid onboarding URL.');
+    }
+    return fallback;
   }
 }
 
@@ -93,7 +138,13 @@ export async function syncConnectAccountStatus(
     const result = await fn(userId ? { userId } : {});
     return result.data;
   } catch (err) {
-    throw formatCallableError('syncConnectAccountStatus', err);
+    if (!isFunctionsUnavailableError(err)) {
+      throw formatCallableError('syncConnectAccountStatus', err);
+    }
+    return callNodeStripeBackend<ConnectAccountStatusResponse>(
+      '/api/stripe/connect/status',
+      userId ? { userId } : {}
+    );
   }
 }
 
@@ -109,7 +160,17 @@ export async function requestExpressDashboardLink(): Promise<ExpressDashboardLin
     }
     return result.data;
   } catch (err) {
-    throw formatCallableError('createExpressDashboardLink', err);
+    if (!isFunctionsUnavailableError(err)) {
+      throw formatCallableError('createExpressDashboardLink', err);
+    }
+    const fallback = await callNodeStripeBackend<ExpressDashboardLinkResponse>(
+      '/api/stripe/connect/dashboard-link',
+      {}
+    );
+    if (!fallback?.url || !isSafeHttpsUrl(fallback.url)) {
+      throw new Error('Stripe returned an invalid Express Dashboard URL.');
+    }
+    return fallback;
   }
 }
 
